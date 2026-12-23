@@ -115,8 +115,13 @@
             </div>
             <div>
               <label class="block text-sm text-gray-400 mb-1">Min Silence: {{ settings.vadMinSilence }}ms</label>
-              <input type="range" v-model.number="settings.vadMinSilence" min="100" max="2000" step="100" class="w-full" />
-              <p class="text-xs text-gray-500 mt-1">Wait before ending speech</p>
+              <input type="range" v-model.number="settings.vadMinSilence" min="100" max="2000" step="50" class="w-full" />
+              <p class="text-xs text-gray-500 mt-1">Pause that ends an utterance. Lower = faster subtitles, but short pauses split sentences.</p>
+            </div>
+            <div>
+              <label class="block text-sm text-gray-400 mb-1">Pre-speech Padding: {{ settings.vadPreSpeechPadMs }}ms</label>
+              <input type="range" v-model.number="settings.vadPreSpeechPadMs" min="0" max="800" step="32" class="w-full" />
+              <p class="text-xs text-gray-500 mt-1">Audio kept from just before speech is detected, so first words aren't clipped. No added delay.</p>
             </div>
           </div>
         </div>
@@ -243,6 +248,11 @@
                 <button @click="resetAdvancedSettings" class="w-full bg-gray-700 hover:bg-gray-600 text-white px-3 py-2 rounded transition-colors text-sm mt-6">Reset</button>
               </div>
             </div>
+            <label class="flex items-center gap-2 text-sm text-gray-300 mt-4">
+              <input type="checkbox" v-model="settings.whisperKeepContext" class="accent-orange-500">
+              Keep context between chunks
+            </label>
+            <p class="text-xs text-gray-500 mt-1">Feeds the previous line to Whisper so it mishears less. Turn off if Whisper starts repeating itself.</p>
           </div>
         </div>
 
@@ -510,6 +520,22 @@
           <h3 class="text-lg font-medium mb-3 text-cyan-400">📺 Subtitle Display</h3>
 
           <div class="mb-4">
+            <label class="flex items-center gap-2 text-sm text-gray-300">
+              <input type="checkbox" v-model="settings.subtitleRollUp" class="accent-cyan-500">
+              Roll-up captions (two lines)
+            </label>
+            <p class="text-xs text-blue-400 mt-1">TV-caption style for translation layers: the previous line stays on screen above the new one instead of blanking between sentences. Takes effect when a window is (re)opened.</p>
+          </div>
+
+          <div class="mb-4">
+            <label class="flex items-center gap-2 text-sm text-gray-300">
+              <input type="checkbox" v-model="settings.subtitleClauseChunks" class="accent-cyan-500">
+              Translate by phrase
+            </label>
+            <p class="text-xs text-blue-400 mt-1">Send long unfinished sentences for translation at natural breaks (commas, "and", "so", "because"…) instead of waiting for the full stop. Faster subtitles, slightly less polished translation.</p>
+          </div>
+
+          <div class="mb-4">
             <label class="block text-sm text-gray-400 mb-1">Queue Max Depth: {{ settings.subtitleQueueMaxDepth === 0 ? 'Unlimited' : settings.subtitleQueueMaxDepth }}</label>
             <div class="flex items-center gap-4">
               <input type="range" v-model.number="settings.subtitleQueueMaxDepth" min="0" max="10" step="1" class="flex-1" />
@@ -739,6 +765,7 @@ const settings = ref({
   vadEnabled: true,
   vadThreshold: 0.5,
   vadMinSilence: 500,
+  vadPreSpeechPadMs: 320,
   // Audio
   audioDeviceId: undefined as string | undefined,
   recognitionLanguages: ['en'] as string[],
@@ -760,6 +787,8 @@ const settings = ref({
   deeplApiUrl: '',
   // Subtitle display
   subtitleQueueMaxDepth: 0,
+  subtitleRollUp: true,
+  subtitleClauseChunks: true,
   subtitleCPS: 17,
   subtitleMaxSentences: 1,
   nllbNumBeams: 5,
@@ -800,6 +829,7 @@ const settings = ref({
   step: 1000,
   length: 5000,
   keep: 400,
+  whisperKeepContext: true,
   beamSize: 5,
   vth: 0.7,
   // Legacy compat
@@ -1103,6 +1133,7 @@ const saveSettings = async () => {
   // Update live pipeline settings (clone the reactive array — a Vue proxy can't be structured-cloned over IPC)
   window.ipcRenderer.send('update-sentence-split-chars', JSON.parse(JSON.stringify(settings.value.sentenceSplitChars)))
   await window.ipcRenderer.invoke('set-active-stt-provider', settings.value.sttProvider)
+  await window.ipcRenderer.invoke('vad-apply-settings')
 
   alert('Settings saved!')
 }

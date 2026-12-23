@@ -210,6 +210,13 @@
                 <p class="text-xs text-gray-500 mt-1">Optional — only for projecting to a physical screen. For OBS capture leave as Windowed.</p>
               </div>
               <div>
+                <label class="flex items-center gap-2 text-sm text-gray-400">
+                  <input type="checkbox" v-model="selectedPreset.overlay" @change="reopenIfActive(selectedPreset)" class="accent-blue-500">
+                  Desktop overlay
+                </label>
+                <p class="text-xs text-gray-500 mt-1">Floating subtitle bar along the bottom of the screen (on the Target Display, if set) — transparent, always on top, clicks pass through. Close it from here.</p>
+              </div>
+              <div>
                 <label class="block text-sm text-gray-400 mb-1">Vertical Alignment</label>
                 <select v-model="selectedPreset.style.justifyContent" class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2">
                   <option value="flex-start">Top</option>
@@ -583,6 +590,7 @@ interface WindowPreset {
   gridRows?: number      // 0 = auto
   gridGap?: number
   enabled?: boolean      // false = no STT/translation for this preset (default true)
+  overlay?: boolean      // true = frameless, transparent, always-on-top, click-through subtitle bar
 }
 
 const presets = ref<WindowPreset[]>([])
@@ -1003,7 +1011,9 @@ const openWindow = async (preset: WindowPreset) => {
   try {
     await window.ipcRenderer.invoke('create-projection-window', { 
       id: preset.id, 
-      title: preset.name 
+      title: preset.name,
+      overlay: !!preset.overlay,
+      displayId: preset.targetDisplayId
     })
     activeWindows.value.add(preset.id)
     
@@ -1013,8 +1023,8 @@ const openWindow = async (preset: WindowPreset) => {
       languages: JSON.parse(JSON.stringify(preset.languages))
     })
     
-    // Position window if display target is set
-    if (preset.targetDisplayId) {
+    // Position window if display target is set (overlays position themselves)
+    if (preset.targetDisplayId && !preset.overlay) {
       await window.ipcRenderer.invoke('move-to-display', {
         windowId: preset.id,
         displayId: preset.targetDisplayId
@@ -1029,6 +1039,11 @@ const openWindow = async (preset: WindowPreset) => {
   } catch (error) {
     console.error('Failed to open window:', error)
   }
+}
+
+// Overlay mode changes the window type — recreate an open window to apply it
+const reopenIfActive = (preset: WindowPreset) => {
+  if (activeWindows.value.has(preset.id)) openWindow(preset)
 }
 
 const closeWindow = async (id: string) => {
@@ -1270,6 +1285,7 @@ const toggleTranscription = async () => {
       stopGcpAudioCapture()
     } else if (provider === 'LOCAL') {
       await window.ipcRenderer.invoke('stop-local-transcription')
+      stopGcpAudioCapture() // VAD-only capture
     } else if (provider === 'SHERPA_ONNX') {
       await window.ipcRenderer.invoke('stop-sherpa-transcription')
       stopGcpAudioCapture() // same audio capture mechanism
@@ -1312,14 +1328,24 @@ const toggleTranscription = async () => {
       isTranscribing.value = true
     } else if (provider === 'LOCAL') {
       const deviceId = audioDevices.value[0]?.deviceId || '0'
-      const language = settings?.language || 'auto'
+      // Whisper takes one language — use the first Recognition Language ('multi' = auto-detect);
+      // the legacy `language` field has no control in Settings anymore
+      const firstLang = settings?.recognitionLanguages?.[0]
+      const language = firstLang && firstLang !== 'multi' ? firstLang : (settings?.language || 'auto')
       const model = settings?.model || 'small'
-      
+      // whisper-stream captures the mic itself — pass the selected device's name so
+      // main can route it to the same input
+      const deviceLabel = audioDevices.value.find(d => d.deviceId === selectedAudioDeviceId.value)?.label || ''
+
       await window.ipcRenderer.invoke('start-local-transcription', {
         deviceId,
+        deviceLabel,
         language,
         model
       })
+      // whisper-stream records the mic itself; this parallel capture only feeds Silero VAD,
+      // which gates out Whisper's text during silence and marks utterance ends
+      await startPcmAudioCapture('vad-audio-chunk')
       isTranscribing.value = true
     } else if (provider === 'SHERPA_ONNX') {
       const sherpaModel = settings?.sherpaModel || ''
@@ -1429,7 +1455,10 @@ const stopGcpAudioCapture = () => {
 }
 
 // Sherpa-ONNX audio capture — same as GCP but sends to 'sherpa-audio-chunk'
-const startSherpaAudioCapture = async () => {
+const startSherpaAudioCapture = () => startPcmAudioCapture('sherpa-audio-chunk')
+
+// Capture the selected mic as 16 kHz mono PCM16 and stream it to main on `channel`
+const startPcmAudioCapture = async (channel: string) => {
   try {
     gcpAudioStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -1447,13 +1476,13 @@ const startSherpaAudioCapture = async () => {
         const s = Math.max(-1, Math.min(1, inputData[i]))
         int16Data[i] = s < 0 ? s * 0x8000 : s * 0x7FFF
       }
-      window.ipcRenderer.send('sherpa-audio-chunk', int16Data.buffer)
+      window.ipcRenderer.send(channel, int16Data.buffer)
     }
     source.connect(gcpScriptProcessor)
     gcpScriptProcessor.connect(gcpAudioContext.destination)
-    console.log('Sherpa-ONNX audio capture started')
+    console.log(`Audio capture started (${channel})`)
   } catch (error) {
-    console.error('Failed to start Sherpa audio capture:', error)
+    console.error(`Failed to start audio capture (${channel}):`, error)
   }
 }
 

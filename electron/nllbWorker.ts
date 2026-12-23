@@ -8,6 +8,17 @@ const require = createRequire(import.meta.url)
 
 let translator: any = null
 let isReady = false
+
+// Runs either as an Electron utilityProcess (WASM build, parentPort messaging) or as a
+// child_process.fork with ELECTRON_RUN_AS_NODE (native onnxruntime-node on CUDA, IPC messaging).
+const isForked = !process.parentPort
+const send = (m: any): void => {
+    if (isForked) process.send!(m)
+    else process.parentPort.postMessage(m)
+}
+const onMessage = (handler: (msg: any) => void) => isForked
+    ? process.on('message', handler)
+    : process.parentPort.on('message', (e: any) => handler(e.data))
 let currentCacheDir = ''   // set on init; used to persist HF downloads to disk
 
 // The transformers.js WEB build loads model files via fetch() (browser style):
@@ -91,13 +102,45 @@ async function loadWebTransformers(): Promise<{ pipeline: any; env: any; ortDist
     }
 }
 
-process.parentPort.on('message', async (e: any) => {
-    const msg = e.data
+// Native Node build of transformers.js → onnxruntime-node: CUDA on Linux/Windows, all CPU
+// cores on macOS (no CUDA there; native multi-threaded CPU is far faster than the WASM path).
+// Only usable outside a utilityProcess (it segfaults there), hence the forked Node-mode process.
+async function loadNativeTranslator(modelId: string, cacheDir: string, allowDownload: boolean, device: 'cuda' | 'cpu') {
+    const { pipeline, env } = await import('@huggingface/transformers')
+    env.allowLocalModels = true
+    env.allowRemoteModels = allowDownload
+    env.cacheDir = cacheDir
+    env.localModelPath = cacheDir.endsWith(path.sep) ? cacheDir : cacheDir + path.sep
+    // GPU: fp16 runs fully on the GPU (~3-4x faster than q8, whose int8 ops bounce to the
+    // CPU) — use it when its files are present (downloaded with allowDownload), else q8.
+    // CPU: q8 is the fastest choice.
+    const fp16Present = fs.existsSync(path.join(cacheDir, modelId, 'onnx', 'encoder_model_fp16.onnx'))
+    const dtype = device === 'cuda' && (fp16Present || allowDownload) ? 'fp16' : 'q8'
+    console.log(`[NLLB] Loading model "${modelId}" natively (${device.toUpperCase()}, ${dtype})`)
+    return pipeline('translation', modelId, {
+        dtype,
+        device,
+        local_files_only: !allowDownload,
+    })
+}
+
+onMessage(async (msg: any) => {
     if (msg.type === 'init') {
         const allowDownload = msg.payload.allowDownload
         const cacheDir = msg.payload.cacheDir
         const modelId = msg.payload.modelId || 'Xenova/nllb-200-distilled-600M'
         currentCacheDir = cacheDir
+
+        if (msg.payload.device === 'cuda' || msg.payload.device === 'cpu') {
+            try {
+                translator = await loadNativeTranslator(modelId, cacheDir, allowDownload, msg.payload.device)
+                isReady = true
+                send({ type: 'init-success' })
+            } catch (error: any) {
+                send({ type: 'init-error', error: error?.stack || error?.message || String(error) })
+            }
+            return
+        }
 
         try {
             const { pipeline, env, ortDistDir } = await loadWebTransformers()
@@ -128,15 +171,15 @@ process.parentPort.on('message', async (e: any) => {
                 }
             )
             isReady = true
-            process.parentPort.postMessage({ type: 'init-success' })
+            send({ type: 'init-success' })
         } catch (error: any) {
-            process.parentPort.postMessage({ type: 'init-error', error: error?.stack || error?.message || String(error) })
+            send({ type: 'init-error', error: error?.stack || error?.message || String(error) })
         }
     }
     else if (msg.type === 'translate') {
         const id = msg.payload?.id
         if (!isReady || !translator) {
-            process.parentPort.postMessage({ type: 'translate-error', error: 'Not ready', id })
+            send({ type: 'translate-error', error: 'Not ready', id })
             return
         }
 
@@ -153,9 +196,9 @@ process.parentPort.on('message', async (e: any) => {
             })
 
             const translatedText = result[0]?.translation_text || text
-            process.parentPort.postMessage({ type: 'translate-success', id, translatedText })
+            send({ type: 'translate-success', id, translatedText })
         } catch (error: any) {
-            process.parentPort.postMessage({ type: 'translate-error', id, error: error?.message || String(error) })
+            send({ type: 'translate-error', id, error: error?.message || String(error) })
         }
     }
 })

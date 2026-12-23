@@ -21,6 +21,12 @@ import { ModelService } from './ModelService'
 // const require = createRequire(import.meta.url)
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+// Timestamp main-process log lines (HH:MM:SS.mmm) so pipeline latency can be read off the log
+for (const level of ['log', 'warn', 'error'] as const) {
+  const original = console[level].bind(console)
+  console[level] = (...args: any[]) => original(new Date().toISOString().slice(11, 23), ...args)
+}
+
 // The built directory structure
 //
 // ├─┬─┬ dist
@@ -86,11 +92,29 @@ function ensureBackgroundsDir() {
 }
 
 
+// Silero VAD (v5) works in 512-sample frames = 32 ms at 16 kHz; Settings expose times in ms
+const VAD_FRAME_MS = 32
+
+function vadConfigFromSettings(settings: any) {
+  const frames = (ms: number) => Math.max(1, Math.round(ms / VAD_FRAME_MS))
+  return {
+    enabled: settings?.vadEnabled ?? true,
+    positiveSpeechThreshold: settings?.vadThreshold ?? 0.5,
+    negativeSpeechThreshold: settings?.vadNegativeThreshold ?? 0.35,
+    // Audio kept from before speech is detected, so the first word isn't clipped
+    preSpeechPadFrames: settings?.vadPreSpeechPad ?? frames(settings?.vadPreSpeechPadMs ?? 320),
+    // Pause length that ends an utterance ("Min Silence")
+    redemptionFrames: settings?.vadRedemptionFrames ?? frames(settings?.vadMinSilence ?? 256),
+    minSpeechFrames: settings?.vadMinSpeechFrames ?? 3,
+  }
+}
+
 // Send a transcript payload both to the Electron projection window (if open) and
 // to any connected OBS Browser Source clients for that window/preset.
 function sendTranscript(win: BrowserWindow | undefined, windowId: string, payload: any) {
   if (win && !win.isDestroyed()) win.webContents.send('transcript-update', payload)
-  obsServer?.broadcastTranscript(windowId, payload)
+  // Revisions and provisional text update already-shown captions — only the roll-up overlay applies them
+  if (!payload.isRevision && !payload.isProvisional) obsServer?.broadcastTranscript(windowId, payload)
 }
 
 // Resolve the language layers for a target — from memory if a window is open,
@@ -164,7 +188,7 @@ async function broadcastToProjectionWindows(channel: string, data: any) {
 
       // Live layers: only forward sentence-level text (interim handled by broadcastLiveCaption)
       if (!isTranslationLayer) {
-        if (data.isSentence) sendTranscript(win, windowId, { ...data, layerId: layer.id })
+        if (data.isSentence && !data.isRevision && !data.isProvisional) sendTranscript(win, windowId, { ...data, layerId: layer.id })
         return
       }
 
@@ -245,29 +269,66 @@ function createMainWindow() {
   }
 }
 
-function createProjectionWindow(id: string, title: string = 'Projection') {
-  const windowTitle = `${title} - DilMesh`
-  const win = new BrowserWindow({
-    width: 800,
-    height: 200,
-    title: windowTitle, // Set initial title
+// Overlay windows: frameless, transparent, always-on-top, click-through subtitle bar
+const overlayWindowIds = new Set<string>()
 
-    // frame: false, // Frameless for subtitles
-    titleBarStyle: 'hidden', // Hide title bar but keep traffic lights
-    trafficLightPosition: { x: 10, y: 10 },
+function createProjectionWindow(id: string, title: string = 'Projection', overlay: boolean = false, displayId?: number) {
+  const windowTitle = `${title} - DilMesh`
+  const common = {
+    title: windowTitle, // Set initial title
     transparent: true, // Transparent support
     hasShadow: false,
     icon: path.join(process.env.VITE_PUBLIC, 'tray-icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.mjs'),
+      // Subtitle windows are rarely focused (the overlay never is); throttled, they stop
+      // producing frames and new captions' fade/scroll animations stall for seconds
+      backgroundThrottling: false,
     }
-  })
+  }
+
+  let win: BrowserWindow
+  if (overlay) {
+    // Dock along the bottom of the target display's work area
+    const display = screen.getAllDisplays().find(d => d.id === displayId)
+      || screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+    const area = display.workArea
+    const width = Math.round(area.width * 0.8)
+    const height = 240
+    win = new BrowserWindow({
+      ...common,
+      x: area.x + Math.round((area.width - width) / 2),
+      y: area.y + area.height - height - 40,
+      width,
+      height,
+      frame: false,
+      backgroundColor: '#00000000',
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      focusable: false,
+      resizable: false,
+    })
+    win.setAlwaysOnTop(true, 'screen-saver')
+    win.setVisibleOnAllWorkspaces(true)
+    win.setIgnoreMouseEvents(true)
+    overlayWindowIds.add(id)
+  } else {
+    win = new BrowserWindow({
+      ...common,
+      width: 800,
+      height: 200,
+      // frame: false, // Frameless for subtitles
+      titleBarStyle: 'hidden', // Hide title bar but keep traffic lights
+      trafficLightPosition: { x: 10, y: 10 },
+    })
+  }
 
   projectionWindows.set(id, win)
 
+  const query = `title=${encodeURIComponent(title)}${overlay ? '&overlay=1' : ''}`
   const url = VITE_DEV_SERVER_URL
-    ? `${VITE_DEV_SERVER_URL}#/projection/${id}?title=${encodeURIComponent(title)}`
-    : `file://${path.join(RENDERER_DIST, 'index.html')}#/projection/${id}?title=${encodeURIComponent(title)}`
+    ? `${VITE_DEV_SERVER_URL}#/projection/${id}?${query}`
+    : `file://${path.join(RENDERER_DIST, 'index.html')}#/projection/${id}?${query}`
 
   win.loadURL(url)
 
@@ -281,7 +342,11 @@ function createProjectionWindow(id: string, title: string = 'Projection') {
   })
 
   win.on('closed', () => {
+    // A replaced window's late 'closed' must not drop its successor's entries
+    const current = projectionWindows.get(id)
+    if (current && current !== win) return
     projectionWindows.delete(id)
+    overlayWindowIds.delete(id)
     windowStyles.delete(id)
     obsServer?.notifyWindowClosed(id)
   })
@@ -344,6 +409,19 @@ function createTray() {
 }
 
 app.setName('DilMesh')
+
+// Draw DilMesh's windows on the CPU: with Whisper/NLLB running CUDA on the same GPU, GPU
+// drawing queued behind that work and froze the subtitle overlay for 1–2 s at a time.
+// The UI is light enough for software rendering; Whisper/NLLB keep using CUDA.
+// DILMESH_GPU_RENDER=1 restores GPU drawing.
+if (!process.env.DILMESH_GPU_RENDER) {
+  app.disableHardwareAcceleration()
+}
+
+// Keep unfocused/covered subtitle windows rendering at full rate (see backgroundThrottling)
+app.commandLine.appendSwitch('disable-renderer-backgrounding')
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+app.commandLine.appendSwitch('disable-background-timer-throttling')
 
 app.on('activate', () => {
   // On OS X it's common to re-create a window in the app when the
@@ -413,11 +491,25 @@ app.whenReady().then(() => {
   // Initialize centralized transcription services (only once)
   if (!localWhisperService) {
     localWhisperService = new LocalWhisperService()
+    // Whisper's live re-transcriptions and NLLB share the GPU — let translations go first
+    localWhisperService.shouldYield = () => (nllbTranslationService?.pendingCount() ?? 0) > 0
 
     // Setup broadcast listeners for LocalWhisper
     localWhisperService.on('transcript', (result) => {
-      console.log('[Main] Broadcasting LocalWhisper transcript:', result.text)
-      broadcastToProjectionWindows('transcript-update', result)
+      handleTranscriptResult(result, 'LOCAL')
+      // Early phrase from a long utterance: show it now (revised with the full sentence later)
+      if (result.phrase && activeSTTProvider === 'LOCAL') flushPhrase('LOCAL')
+    })
+
+    // Speaker stopped: send the unfinished tail now instead of waiting out the idle timer
+    localWhisperService.on('silence', () => {
+      if (activeSTTProvider === 'LOCAL') flushSentenceRemainder('LOCAL')
+    })
+
+    // Utterance mode: a pause ends an utterance — show what's pending as a phrase now;
+    // the sentence is revised whole once it finishes (or after the idle timeout)
+    localWhisperService.on('utterance-end', () => {
+      if (activeSTTProvider === 'LOCAL') flushPhrase('LOCAL')
     })
 
     localWhisperService.on('error', (error) => {
@@ -450,10 +542,12 @@ app.whenReady().then(() => {
   let sentenceSeq = 0
 
   // Sentence-boundary regex (one-or-more of the configured punctuation chars)
+  // A boundary is punctuation followed by whitespace or the end of the text, so "3.5",
+  // "Node.js" and "1,000" stay intact
   function buildSentenceSplitRegex(chars: string[]): RegExp {
-    if (!chars || chars.length === 0) return /[.!?…]+/g
+    if (!chars || chars.length === 0) return /[.!?…]+(?=\s|$)/g
     const escaped = chars.map(c => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('')
-    return new RegExp(`[${escaped}]+`, 'g')
+    return new RegExp(`[${escaped}]+(?=\\s|$)`, 'g')
   }
 
   let splitChars: string[] = ['.', '!', '?', '…']
@@ -464,6 +558,44 @@ app.whenReady().then(() => {
     }
   } catch { /* defaults */ }
   let sentenceSplitRe = buildSentenceSplitRegex(splitChars)
+
+  // Diagnostics: main-process stalls and overlay frame rate
+  let lagCheckAt = Date.now()
+  setInterval(() => {
+    const lag = Date.now() - lagCheckAt - 100
+    if (lag > 200) console.log(`[Diag] main process stalled ${lag} ms`)
+    lagCheckAt = Date.now()
+  }, 100)
+  ipcMain.on('overlay-fps', (_, { fps, maxGap }: { fps: number, maxGap: number }) => {
+    if (fps < 30 || maxGap > 200) console.log(`[Diag] overlay rendering ${fps} fps, worst frame gap ${maxGap} ms`)
+  })
+
+  // Overlay reports when a caption actually reaches the screen (end-to-end latency)
+  ipcMain.on('caption-shown', (event, { seq, revision, text }: { seq: number, revision: boolean, text: string }) => {
+    console.log(`[Overlay] shown ${revision ? 'revision' : 'caption'} [seq=${seq}]: "${String(text).substring(0, 40)}"`)
+
+    // Debug: DILMESH_DEBUG_CAPTURE=<dir> saves what the overlay actually rendered at
+    // several moments after each caption, to compare against the log timestamps
+    const captureDir = process.env.DILMESH_DEBUG_CAPTURE
+    if (captureDir) {
+      fs.mkdirSync(captureDir, { recursive: true })
+      for (const afterMs of [0, 250, 500, 1000, 2000, 4000]) {
+        setTimeout(async () => {
+          if (event.sender.isDestroyed()) return
+          const image = await event.sender.capturePage()
+          const at = new Date().toISOString().slice(11, 23).replace(/:/g, '-')
+          fs.writeFileSync(path.join(captureDir, `${at}_seq${seq}_+${afterMs}ms.png`), image.toPNG())
+        }, afterMs)
+      }
+    }
+  })
+
+  // Settings → Save: apply VAD sensitivity / min silence / pre-speech padding live
+  ipcMain.handle('vad-apply-settings', async () => {
+    const config = vadConfigFromSettings(store.get('transcription'))
+    await sileroVad?.updateConfig(config)
+    console.log(`[VAD] Settings applied: threshold ${config.positiveSpeechThreshold}, pre-speech pad ${config.preSpeechPadFrames} frames, min silence ${config.redemptionFrames} frames`)
+  })
 
   ipcMain.on('update-sentence-split-chars', (_, chars: string[]) => {
     splitChars = chars
@@ -487,6 +619,39 @@ app.whenReady().then(() => {
     return { sentences, remainder }
   }
 
+  // Phrase-level flushing: break a long unfinished sentence at a natural boundary so
+  // translation starts before the full stop (setting: subtitleClauseChunks, default on)
+  const CLAUSE_MIN_WORDS = 6    // never send a phrase shorter than this
+  const CLAUSE_MAX_WORDS = 16   // past this, break at the last boundary we can find
+  const CLAUSE_CONJUNCTIONS = new Set([
+    'and', 'but', 'so', 'because', 'which', 'while', 'then', 'or', 'although', 'when', 'where', 'if', 'since', 'unless',
+  ])
+
+  function clauseChunksEnabled(): boolean {
+    try {
+      const s: any = store.get('transcription')
+      if (typeof s?.subtitleClauseChunks === 'boolean') return s.subtitleClauseChunks
+    } catch { /* default */ }
+    return true
+  }
+
+  // Returns [phrase, rest] split at the latest boundary that leaves a phrase of at least
+  // CLAUSE_MIN_WORDS, or null if the text should keep waiting for more words.
+  function splitAtClause(text: string): [string, string] | null {
+    const words = text.split(/\s+/).filter(Boolean)
+    if (words.length < CLAUSE_MIN_WORDS + 2) return null // leave room so the rest isn't a stub
+    let cut = -1 // phrase = words[0..cut)
+    for (let i = CLAUSE_MIN_WORDS; i < words.length - 1; i++) {
+      if (/[,;:]$/.test(words[i - 1])) cut = i                        // after "...word,"
+      else if (CLAUSE_CONJUNCTIONS.has(words[i].toLowerCase())) cut = i // before "and ..."
+    }
+    if (cut === -1) {
+      if (words.length < CLAUSE_MAX_WORDS) return null
+      cut = words.length - 2 // run-on with no boundary: send all but the trailing words
+    }
+    return [words.slice(0, cut).join(' '), words.slice(cut).join(' ')]
+  }
+
   function getMaxSentences(): number {
     try {
       const s: any = store.get('transcription')
@@ -495,11 +660,54 @@ app.whenReady().then(() => {
     return 1
   }
 
-  function emitSentence(text: string, lang: string, provider: string) {
+  // Live provisional translation: the words being spoken right now (not yet settled into a
+  // phrase) are translated on every interim so the overlay shows Arabic ~1 s after speech
+  // starts. One in flight at a time; newer text replaces any queued update.
+  let provisionalBusy = false
+  let provisionalNext: { text: string, lang: string, provider: string } | null = null
+
+  function translateProvisional(text: string, lang: string, provider: string) {
+    if (provisionalBusy) { provisionalNext = { text, lang, provider }; return }
+    provisionalBusy = true
+    void broadcastToProjectionWindows('transcript-update', {
+      provider, text, isFinal: false, isSentence: true, isProvisional: true,
+      detectedLanguage: lang, afterSeq: sentenceSeq,
+    }).finally(() => {
+      provisionalBusy = false
+      const next = provisionalNext
+      provisionalNext = null
+      if (next) translateProvisional(next.text, next.lang, next.provider)
+    })
+  }
+
+  function emitSentence(text: string, lang: string, provider: string): number {
     const seq = ++sentenceSeq
     console.log(`[Main] Sentence flush [seq=${seq}] (${provider}/${lang}): "${text.substring(0, 60)}"`)
     void broadcastToProjectionWindows('transcript-update', {
       provider, text, isFinal: true, isSentence: true, detectedLanguage: lang, seq
+    })
+    return seq
+  }
+
+  // Phrases already sent for the sentence in progress (Translate by phrase). Once the
+  // sentence ends, it's re-sent whole as a revision so translation layers can swap the
+  // phrase-by-phrase translations for one coherent sentence.
+  let phraseParts: { text: string, seq: number, at: number }[] = []
+  // Overlays only apply a revision within ~1.5 s of its first phrase appearing; past this
+  // age it would be discarded, and translating it only delays the sentence's last caption
+  const REVISION_MAX_AGE_MS = 1200
+
+  function closeSentence(lang: string, provider: string, tail?: { text: string, seq: number }) {
+    const parts = tail ? [...phraseParts, { ...tail, at: Date.now() }] : phraseParts
+    phraseParts = []
+    if (parts.length < 2) return
+    if (Date.now() - parts[0].at > REVISION_MAX_AGE_MS) return
+    const text = parts.map(p => p.text).join(' ')
+    const seq = ++sentenceSeq
+    console.log(`[Main] Sentence revision [seq=${seq}] replaces ${parts.map(p => p.seq).join(',')}: "${text.substring(0, 60)}"`)
+    void broadcastToProjectionWindows('transcript-update', {
+      provider, text, isFinal: true, isSentence: true, detectedLanguage: lang, seq,
+      isRevision: true, replacesSeqs: parts.map(p => p.seq),
     })
   }
 
@@ -508,12 +716,33 @@ app.whenReady().then(() => {
   let finalBufferLang = ''
   let sentenceIdleTimer: ReturnType<typeof setTimeout> | null = null
   const SENTENCE_IDLE_FLUSH_MS = 1200   // flush the tail if no new final arrives (a pause)
+  // Local Whisper commits a window every ~2 s mid-sentence, so wait past its cadence
+  // before treating an unpunctuated tail as finished (punctuated sentences still flush at once)
+  const LOCAL_WHISPER_IDLE_FLUSH_MS = 3000
 
   function flushSentenceRemainder(provider: string) {
     if (sentenceIdleTimer) { clearTimeout(sentenceIdleTimer); sentenceIdleTimer = null }
     const rem = finalBuffer.trim()
-    if (rem) emitSentence(rem, finalBufferLang, provider)
+    const tail = rem ? { text: rem, seq: emitSentence(rem, finalBufferLang, provider) } : undefined
+    closeSentence(finalBufferLang, provider, tail)
     finalBuffer = ''
+  }
+
+  // Send the unfinished sentence so far as a phrase (kept for the sentence revision) and
+  // close the sentence only if nothing follows within the idle timeout
+  function flushPhrase(provider: string) {
+    const rem = finalBuffer.trim()
+    finalBuffer = ''
+    if (rem) phraseParts.push({ text: rem, seq: emitSentence(rem, finalBufferLang, provider), at: Date.now() })
+    if (sentenceIdleTimer) clearTimeout(sentenceIdleTimer)
+    sentenceIdleTimer = null
+    // Already talking again (next utterance began before this one's text arrived) —
+    // the next utterance end re-arms the timer
+    if (provider === 'LOCAL' && localWhisperService?.isSpeechActive()) return
+    if (phraseParts.length > 0) {
+      const idleMs = provider === 'LOCAL' ? LOCAL_WHISPER_IDLE_FLUSH_MS : SENTENCE_IDLE_FLUSH_MS
+      sentenceIdleTimer = setTimeout(() => flushSentenceRemainder(provider), idleMs)
+    }
   }
 
   function feedFinalText(text: string, lang: string, provider: string) {
@@ -527,14 +756,26 @@ app.whenReady().then(() => {
     // wait for more; a finished sentence reaches the screen right away.
     while (sentences.length > 0) {
       const block = sentences.splice(0, maxSentences).join(' ')
-      emitSentence(block, lang, provider)
+      const seq = emitSentence(block, lang, provider)
+      // The first block finishes any phrase-split sentence (no-op otherwise)
+      closeSentence(lang, provider, { text: block, seq })
     }
 
     finalBuffer = remainder
 
+    // Long unfinished sentence → send its completed phrases now
+    if (clauseChunksEnabled()) {
+      let split: [string, string] | null
+      while ((split = splitAtClause(finalBuffer))) {
+        phraseParts.push({ text: split[0], seq: emitSentence(split[0], lang, provider), at: Date.now() })
+        finalBuffer = split[1]
+      }
+    }
+
     if (sentenceIdleTimer) clearTimeout(sentenceIdleTimer)
     if (finalBuffer.trim()) {
-      sentenceIdleTimer = setTimeout(() => flushSentenceRemainder(provider), SENTENCE_IDLE_FLUSH_MS)
+      const idleMs = provider === 'LOCAL' ? LOCAL_WHISPER_IDLE_FLUSH_MS : SENTENCE_IDLE_FLUSH_MS
+      sentenceIdleTimer = setTimeout(() => flushSentenceRemainder(provider), idleMs)
     }
   }
 
@@ -542,6 +783,7 @@ app.whenReady().then(() => {
     if (sentenceIdleTimer) { clearTimeout(sentenceIdleTimer); sentenceIdleTimer = null }
     finalBuffer = ''
     finalBufferLang = ''
+    phraseParts = []
   }
 
   function handleTranscriptResult(result: any, provider: string) {
@@ -550,6 +792,7 @@ app.whenReady().then(() => {
     // Interim → live captions only (no sentence assembly from non-final text)
     if (!result.isFinal) {
       broadcastLiveCaption({ ...result, provider, isSentence: false })
+      if (result.pendingText) translateProvisional(result.pendingText, lang, provider)
       return
     }
 
@@ -574,16 +817,7 @@ app.whenReady().then(() => {
   if (!sileroVad) {
     sileroVad = new SileroVadService()
     try {
-      const settings: any = store.get('transcription')
-      const vadEnabled = settings?.vadEnabled ?? true
-      sileroVad.initialize({
-        enabled: vadEnabled,
-        positiveSpeechThreshold: settings?.vadThreshold ?? 0.5,
-        negativeSpeechThreshold: settings?.vadNegativeThreshold ?? 0.35,
-        preSpeechPadFrames: settings?.vadPreSpeechPad ?? 1,
-        redemptionFrames: settings?.vadRedemptionFrames ?? 8,
-        minSpeechFrames: settings?.vadMinSpeechFrames ?? 3
-      })
+      sileroVad.initialize(vadConfigFromSettings(store.get('transcription')))
     } catch (error) {
       console.log('[Main] VAD initialization deferred, will passthrough audio')
     }
@@ -605,7 +839,36 @@ app.whenReady().then(() => {
         case 'DEEPGRAM':
           if (deepgramSpeechService) deepgramSpeechService.writeAudio(audioChunk)
           break
+        case 'LOCAL':
+          // Utterance mode buffers speech for whisper-server (no-op in whisper-stream mode)
+          localWhisperService?.writeAudio(audioChunk)
+          break
       }
+    })
+
+    // Sherpa never sees trailing silence (VAD drops it) — end the utterance on VAD speech end
+    sileroVad.on('speech-end', (audio?: Float32Array) => {
+      if (activeSTTProvider === 'SHERPA_ONNX') sherpaOnnxService?.flushUtterance()
+      if (activeSTTProvider === 'LOCAL') localWhisperService?.onSpeechEnd(audio)
+    })
+    sileroVad.on('speech-start', () => {
+      if (activeSTTProvider === 'LOCAL') {
+        localWhisperService?.onSpeechStart()
+        // The idle timeout means "the speaker paused"; it mustn't expire mid-utterance
+        // (that would close the sentence and skip its revision). Re-armed at utterance end.
+        if (sentenceIdleTimer) { clearTimeout(sentenceIdleTimer); sentenceIdleTimer = null }
+      }
+    })
+
+    // Local Whisper captures the mic itself; the renderer mirrors it here for VAD only
+    let lastChunkAt = 0
+    ipcMain.on('vad-audio-chunk', (_, audioData: ArrayBuffer) => {
+      // Diagnostics: chunks are 4096 samples (256 ms) — a long gap means the capturing
+      // window (Dashboard) is being throttled and the VAD is running behind real time
+      const now = Date.now()
+      if (lastChunkAt && now - lastChunkAt > 600) console.log(`[Diag] mic audio gap ${now - lastChunkAt} ms`)
+      lastChunkAt = now
+      sileroVad?.processAudio(Buffer.from(audioData))
     })
   }
 
@@ -727,17 +990,23 @@ app.whenReady().then(() => {
     // Handle both old (string ID) and new (object) formats for backward compatibility
     const id = typeof args === 'string' ? args : args.id
     const title = typeof args === 'object' ? args.title : undefined
+    const overlay = typeof args === 'object' && !!args.overlay
+    const displayId = typeof args === 'object' ? args.displayId : undefined
 
     if (projectionWindows.has(id)) {
       const existing = projectionWindows.get(id)
       if (existing && !existing.isDestroyed()) {
-        if (title) existing.setTitle(`${title} - DilMesh`)
-        existing.show()
-        existing.focus()
-        return
+        if (overlayWindowIds.has(id) === overlay) {
+          if (title) existing.setTitle(`${title} - DilMesh`)
+          existing.show()
+          if (!overlay) existing.focus()
+          return
+        }
+        // Window mode changed (overlay ↔ windowed) — recreate it
+        existing.close()
       }
     }
-    createProjectionWindow(id, title)
+    createProjectionWindow(id, title, overlay, displayId)
   })
 
   ipcMain.handle('get-active-windows', () => {
@@ -990,11 +1259,12 @@ app.whenReady().then(() => {
 
   new ModelService() // Initialize handlers
 
-  ipcMain.handle('start-local-transcription', async (_, { deviceId, language, model }) => {
+  ipcMain.handle('start-local-transcription', async (_, { deviceId, deviceLabel, language, model }) => {
     const id = parseInt(deviceId, 10) || 0
     const settings = store.get('transcription')
     if (localWhisperService) {
-      localWhisperService.start(id, language || 'auto', model || 'small', settings)
+      localWhisperService.setVadGate(!!sileroVad?.isActive())
+      localWhisperService.start(id, language || 'auto', model || 'small', settings, deviceLabel)
     }
   })
 

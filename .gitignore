@@ -24,9 +24,8 @@ dist-electron
 *.sln
 *.sw?
 
-# Whisper model files (large binary files)
-bin/whisper.cpp/models/*.bin
-bin/whisper.cpp/build/
+# whisper.cpp checkout, build and models — created by scripts/setup-local-whisper.sh
+bin/whisper.cpp/
 
 # Electron build artifacts
 release/

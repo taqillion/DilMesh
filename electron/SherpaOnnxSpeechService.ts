@@ -319,6 +319,49 @@ export class SherpaOnnxSpeechService extends EventEmitter {
     }
 
     /**
+     * Finalize the current utterance now. Called on VAD speech-end: VAD only
+     * forwards speech, so neither the offline energy-based silence check nor the
+     * online recognizer's trailing-silence endpoint rules ever see the silence
+     * that would otherwise end the utterance.
+     * Offline: if a decode is already running, the audio stays buffered for the next flush.
+     */
+    flushUtterance(): void {
+        if (!this.isRunning || !this.recognizer) return
+
+        if (!this.isOfflineMode) {
+            if (!this.stream) return
+            while (this.recognizer.isReady(this.stream)) {
+                this.recognizer.decode(this.stream)
+            }
+            const text = (this.recognizer.getResult(this.stream)?.text || '').trim()
+            if (text.length > 0) {
+                this.emit('transcript', {
+                    text,
+                    isFinal: true,
+                    language: this.currentLanguage,
+                    provider: 'SHERPA_ONNX',
+                    confidence: 0.9,
+                })
+            }
+            this.lastText = ''
+            this.recognizer.reset(this.stream)
+            return
+        }
+
+        if (this.isDecoding) return
+        if (this.accumulatedSamples < 16000 * 0.5) return
+
+        const bufferToProcess = this.audioBuffer
+        this.audioBuffer = []
+        this.accumulatedSamples = 0
+        this.silenceSamples = 0
+
+        this.decodeOfflineBufferAsync(bufferToProcess).catch(err => {
+            console.error('[SherpaOnnx] Async decode error:', err)
+        })
+    }
+
+    /**
      * Async decode of audio buffer using OfflineRecognizer.
      * Uses decodeAsync to avoid blocking main thread.
      */

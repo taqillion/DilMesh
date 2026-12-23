@@ -1,5 +1,29 @@
 import { EventEmitter } from 'events'
 import { ipcMain } from 'electron'
+import { createRequire } from 'node:module'
+
+// avr-vad creates its ONNX Runtime session with default options: a thread pool the size
+// of the CPU with spin-waiting on, which kept ~3 cores busy in the main process even in
+// silence. Silero VAD needs ~3 ms per 256 ms chunk, so run it on one thread, no spinning.
+// avr-vad takes no session options, so set them on the same onnxruntime-node instance it
+// loads (shared module cache) before avr-vad is imported.
+function limitVadOnnxThreads() {
+    try {
+        const requireFromVad = createRequire(createRequire(import.meta.url).resolve('avr-vad'))
+        const ort = requireFromVad('onnxruntime-node')
+        if (ort.__dilmeshVadThreadsLimited) return
+        const create = ort.InferenceSession.create.bind(ort.InferenceSession)
+        ort.InferenceSession.create = (model: any, options?: any) => create(model, {
+            intraOpNumThreads: 1,
+            interOpNumThreads: 1,
+            extra: { session: { intra_op: { allow_spinning: '0' }, inter_op: { allow_spinning: '0' } } },
+            ...options,
+        })
+        ort.__dilmeshVadThreadsLimited = true
+    } catch (err) {
+        console.warn('[VAD] Could not limit ONNX Runtime threads:', err)
+    }
+}
 
 export interface VadConfig {
     enabled: boolean
@@ -42,19 +66,28 @@ export class SileroVadService extends EventEmitter {
         this.setupHandlers()
     }
 
+    /** True when VAD is enabled and loaded, i.e. it emits speech-start/speech-end */
+    isActive(): boolean {
+        return this.config.enabled && this.isInitialized
+    }
+
     private setupHandlers() {
         ipcMain.handle('vad-get-config', () => {
             return this.config
         })
 
         ipcMain.handle('vad-update-config', async (_, newConfig: Partial<VadConfig>) => {
-            this.config = { ...this.config, ...newConfig }
-            // If VAD is running, restart with new config
-            if (this.isInitialized) {
-                await this.restart()
-            }
-            return this.config
+            return this.updateConfig(newConfig)
         })
+    }
+
+    async updateConfig(newConfig: Partial<VadConfig>): Promise<VadConfig> {
+        this.config = { ...this.config, ...newConfig }
+        // If VAD is running, restart with new config
+        if (this.isInitialized) {
+            await this.restart()
+        }
+        return this.config
     }
 
     async initialize(config?: Partial<VadConfig>): Promise<boolean> {
@@ -70,6 +103,7 @@ export class SileroVadService extends EventEmitter {
 
         try {
             // Dynamic import to avoid issues if onnxruntime-node is not built
+            limitVadOnnxThreads()
             const { RealTimeVAD } = await import('avr-vad')
 
             if (this.vad) {
@@ -97,7 +131,7 @@ export class SileroVadService extends EventEmitter {
                 onSpeechEnd: (audio: Float32Array) => {
                     this.isSpeaking = false
                     console.log(`[VAD] 🔇 Speech ended (${audio.length} samples)`)
-                    this.emit('speech-end')
+                    this.emit('speech-end', audio)
                 },
                 onFrameProcessed: (_probabilities: { isSpeech: number; notSpeech: number }, _frame: Float32Array) => {
                     // Called for every processed frame — we use this to decide

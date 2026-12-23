@@ -1,5 +1,6 @@
 import { app } from 'electron'
 import { utilityProcess, UtilityProcess } from 'electron'
+import { fork, ChildProcess } from 'child_process'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { store } from './store'
@@ -14,7 +15,8 @@ interface TranslationCache {
 }
 
 export class NllbTranslationService {
-    private worker: UtilityProcess | null = null
+    private worker: UtilityProcess | ChildProcess | null = null
+    private post: (msg: any) => void = () => {}
     private cache: TranslationCache = {}
     private isLoaded: boolean = false
     private translateCallbacks: Map<string, { resolve: (val: string) => void, reject: (err: any) => void }> = new Map()
@@ -67,11 +69,16 @@ export class NllbTranslationService {
         if (this.isLoaded && this.loadedModelId !== modelId) {
             await this.destroy()
         }
-        this.initPromise = this.startWorker(allowDownload, modelId).finally(() => { this.initPromise = null })
+        this.initPromise = (async () => {
+            if (await this.startWorker(allowDownload, modelId, true)) return true
+            console.log('[NLLB] Native engine unavailable — falling back to WASM (slow)')
+            await this.destroy()
+            return this.startWorker(allowDownload, modelId, false)
+        })().finally(() => { this.initPromise = null })
         return this.initPromise
     }
 
-    private startWorker(allowDownload: boolean, modelId: string): Promise<boolean> {
+    private startWorker(allowDownload: boolean, modelId: string, gpu: boolean): Promise<boolean> {
         return new Promise((resolve) => {
             // Resolve the init promise at most once, and never reject (callers treat false as "not ready")
             const settleInit = (ok: boolean) => {
@@ -84,20 +91,40 @@ export class NllbTranslationService {
 
             try {
                 const workerPath = path.join(__dirname, 'nllbWorker.js')
-                this.worker = utilityProcess.fork(workerPath, [], {
-                    execArgv: ['--max-old-space-size=8192'], // 8GB heap limit to prevent V8 code 5 OOM crashes
-                    stdio: 'pipe'
-                })
+                const execArgv = ['--max-old-space-size=8192'] // 8GB heap limit to prevent V8 code 5 OOM crashes
+                let worker: UtilityProcess | ChildProcess
+                if (gpu) {
+                    // Native onnxruntime-node segfaults inside a utilityProcess, so the GPU
+                    // worker runs as a plain Node-mode child of the Electron binary instead
+                    const child = fork(workerPath, [], {
+                        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+                        execArgv,
+                        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+                    })
+                    this.post = (msg) => child.send(msg)
+                    worker = child
+                } else {
+                    const utility = utilityProcess.fork(workerPath, [], { execArgv, stdio: 'pipe' })
+                    this.post = (msg) => utility.postMessage(msg)
+                    worker = utility
+                }
+                this.worker = worker
 
-                this.worker.stdout?.on('data', (data) => console.log(`[NLLB Worker STDOUT]: ${data.toString()}`))
-                this.worker.stderr?.on('data', (data) => console.error(`[NLLB Worker STDERR]: ${data.toString()}`))
+                // Shared event surface of both process types
+                const proc = worker as {
+                    on(event: string, listener: (...args: any[]) => void): unknown
+                    stdout?: NodeJS.ReadableStream | null
+                    stderr?: NodeJS.ReadableStream | null
+                }
+                proc.stdout?.on('data', (data: Buffer) => console.log(`[NLLB Worker STDOUT]: ${data.toString()}`))
+                proc.stderr?.on('data', (data: Buffer) => console.error(`[NLLB Worker STDERR]: ${data.toString()}`))
 
-                this.worker.on('message', (msg: any) => {
+                proc.on('message', (msg: any) => {
                     if (msg.type === 'init-success') {
                         this.isLoaded = true
                         this.loadedModelId = modelId
                         this.lastFailTime = 0
-                        console.log(`[NLLB] Model "${modelId}" loaded successfully in Worker`)
+                        console.log(`[NLLB] Model "${modelId}" loaded successfully in Worker (${gpu ? 'native' : 'WASM'})`)
                         settleInit(true)
                     } else if (msg.type === 'init-error') {
                         console.error('[NLLB] Failed to load model in worker:', msg.error)
@@ -118,8 +145,10 @@ export class NllbTranslationService {
                     }
                 })
 
-                this.worker.on('exit', (code) => {
+                proc.on('exit', (code: number | null) => {
                     console.log(`[NLLB Worker] exited with code ${code}`)
+                    // A replaced worker (e.g. the GPU attempt before the CPU fallback) must not reset the new one
+                    if (this.worker && this.worker !== worker) return
                     const wasLoaded = this.isLoaded
                     this.isLoaded = false
                     this.worker = null
@@ -135,9 +164,10 @@ export class NllbTranslationService {
                 this.initCallback = { resolve: () => settleInit(true), reject: () => settleInit(false) }
 
                 console.log(`[NLLB] Sending init command to worker (model: ${modelId}, allowDownload: ${allowDownload})...`)
-                this.worker.postMessage({
+                this.post({
                     type: 'init',
-                    payload: { allowDownload, cacheDir: this.cacheDir, modelId }
+                    // macOS has no CUDA: the native worker runs on all CPU cores there
+                    payload: { allowDownload, cacheDir: this.cacheDir, modelId, device: gpu ? (process.platform === 'darwin' ? 'cpu' : 'cuda') : 'wasm' }
                 })
 
             } catch (error) {
@@ -179,9 +209,11 @@ export class NllbTranslationService {
 
         return new Promise<string>((resolve) => {
             const id = Math.random().toString(36).substring(7)
+            const startedAt = Date.now()
 
             this.translateCallbacks.set(id, {
                 resolve: (translatedText: string) => {
+                    console.log(`[NLLB] Translated in ${Date.now() - startedAt} ms: "${translatedText}"`)
                     this.cache[cacheKey] = translatedText
                     resolve(translatedText)
                 },
@@ -198,7 +230,7 @@ export class NllbTranslationService {
                 if (typeof s?.nllbNumBeams === 'number') numBeams = s.nllbNumBeams
             } catch { /* default */ }
 
-            this.worker!.postMessage({
+            this.post({
                 type: 'translate',
                 payload: { text, srcLang, tgtLang, id, numBeams }
             })
@@ -207,6 +239,11 @@ export class NllbTranslationService {
 
     isReady(): boolean {
         return this.isLoaded
+    }
+
+    /** Translations dispatched to the worker and not yet answered */
+    pendingCount(): number {
+        return this.translateCallbacks.size
     }
 
     clearCache(): void {
@@ -227,7 +264,8 @@ export class NllbTranslationService {
      * Convert short language code to NLLB format.
      */
     static toNllbCode(langCode: string): string {
-        if (!langCode) return 'eng_Latn'
+        // NLLB has no auto-detect — STT engines without language ID report "auto"
+        if (!langCode || langCode.toLowerCase() === 'auto') return 'eng_Latn'
         // Strip region codes (e.g., "tr-TR" -> "tr")
         const baseCode = langCode.split('-')[0].toLowerCase()
         return NllbTranslationService.LANG_MAP[baseCode] || langCode
